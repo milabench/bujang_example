@@ -1,0 +1,10 @@
+[project]
+name = "bujang-example"
+version = "0.1.0"
+description = "Example jobs for bujang: MNIST training logging its data with bujang.logs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch", "torchvision", "argklass"]
+
+# bujang.logs uses the standard library only: install bujang without its server dependencies,
+#   pip install --no-deps "bujang>=0.1.13"
