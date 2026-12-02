@@ -18,6 +18,10 @@ event("train", epoch=1, step=100, loss=0.42)   # one line of $BUJANG_OUTPUT_DIR/
 {"time": 1764597960.123, "type": "train", "data": {"epoch": 1, "step": 100, "loss": 0.42}}
 ```
 
+With several GPUs every rank writes its own files, `data.<rank>.jsonl` and `log.<rank>.jsonl`, with `rank` in the
+`data` of their lines; `--log-ranks 0` (or `0,3`) keeps those of some ranks only. The timings (`rate`, `span`, `lap`) are
+those of rank 0.
+
 | file (in `$BUJANG_OUTPUT_DIR`) | type | data |
 |---|---|---|
 | `data.jsonl` | `config` | the arguments, the device, `world_size` (GPUs) |
