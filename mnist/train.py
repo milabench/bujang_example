@@ -1,16 +1,25 @@
-"""MNIST on one GPU (or the CPU), its training data written with bujang.logs for the job page.
+"""MNIST on every visible GPU of the node (or the CPU), its data written for the job page by bujang.instrumentation.
 
     python mnist/train.py --data <folder with MNIST/raw> --epochs 1
+
+Several GPUs: one process per GPU (DistributedDataParallel), --batch-size is per GPU. Rank 0 writes the events.
 
 Writes to $BUJANG_OUTPUT_DIR (the current folder outside a bujang job), synced back to your machine:
 
 * data.jsonl: the events plotted by the Overview tab of the job page
-    - "config": the arguments and the device, once
-    - "progress": epoch, step, samples, total, seconds, every --progress-interval seconds
+    - "config": the arguments, the device and the number of GPUs, once
+    - "progress": epoch, global_current_step, global_total_step (the steps of the whole training), elapsed
+      (seconds since it started), every --progress-interval seconds and after each epoch
     - "train":  epoch, step, samples, loss (the average of the epoch), lr, after each epoch
     - "test":   epoch, loss, accuracy, after each epoch
     - "epoch":  epoch, seconds, samples_per_second, after each epoch
-* log.jsonl: the logging messages, in the same format
+    - "gpu": load, memory, temperature and power of each GPU, every second (with voir installed)
+    - "rate", "span", "lap": the timings of each batch: its throughput, and the time spent waiting for it
+      and working on it (TimedIterator), after each epoch
+* load.train.w<worker>.jsonl: the "span" events of the data loader workers (TimedDataset)
+* samples/*.png: images of the validation set to inspect, at the end: 3 the model gets right and at most 5 it
+  gets wrong, their label and the prediction in their name
+* log.jsonl: the logging messages, in the same format (the log view of the Overview tab)
 
 With --save-model, the model goes to --checkpoint-dir, $BUJANG_WORKSPACE_DIR/checkpoints by default: the
 workspace stays on the cluster (shared by the steps of a pipeline, never synced back), output/ is for
@@ -21,16 +30,21 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import sys
 import time
 from dataclasses import asdict, dataclass
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from argklass import ArgumentParser, argument
-from bujang.logs import event, setup_jsonl
+from bujang.instrumentation import TimedDataset, TimedIterator, event, setup_jsonl
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
 from torch.optim.lr_scheduler import StepLR
+from torch.utils.data.distributed import DistributedSampler
 from torchvision import datasets, transforms
 
 log = logging.getLogger("mnist")
@@ -56,11 +70,11 @@ class Net(nn.Module):
 
 @dataclass
 class Arguments:
-    """MNIST on one GPU (or the CPU), its training data written with bujang.logs"""
+    """MNIST on every visible GPU (or the CPU), its training data written with bujang.instrumentation"""
 
     data_dir: str = argument("--data", default="data")  # folder holding MNIST/raw (downloaded there when missing)
     epochs: int = 1  # training epochs
-    batch_size: int = 64  # training batch size
+    batch_size: int = 64  # training batch size, per GPU
     test_batch_size: int = 1000  # test batch size
     lr: float = 1.0  # learning rate of Adadelta
     gamma: float = 0.7  # learning rate decay per epoch
@@ -70,22 +84,35 @@ class Arguments:
     # where --save-model writes: the workspace, kept on the cluster (output/ is synced back)
     checkpoint_dir: str = os.path.join(os.environ.get("BUJANG_WORKSPACE_DIR") or ".", "checkpoints")
     seed: int = 1  # random seed
-    workers: int = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))  # data loader workers
+    workers: int = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))  # data loader workers, per GPU
 
 
 def arguments(argv=None) -> Arguments:
     return ArgumentParser(dataclass=Arguments).parse_args(argv)
 
 
-def train(args, model, device, loader, optimizer, epoch, step):
+def total_steps(args, loader):
+    """The steps of the whole training"""
+    return args.epochs * (1 if args.dry_run else len(loader))
+
+
+def train(args, model, device, loader, optimizer, epoch, step, rank, world, started):
     """One epoch; its average loss in a "train" event. The losses stay on the device until the end
     of the epoch: one synchronization per epoch, not one per batch (``loss.item()``). A "progress"
-    event every --progress-interval seconds says how far the epoch is, from counters only (no sync)."""
+    event every --progress-interval seconds says how far the training (since `started`) is, from counters
+    only (no sync).
+    The samples are those of all the GPUs."""
     model.train()
     losses = []
     samples = 0
-    total = len(loader.dataset)
-    start = last = time.time()
+    total = total_steps(args, loader)
+    last = time.time()
+
+    def progress(now):
+        elapsed = now - started
+        event("progress", epoch=epoch, global_current_step=step, global_total_step=total, elapsed=elapsed)
+        log.info("epoch %d: step %d / %d (%.0f%%), %.1f s elapsed", epoch, step, total, 100 * step / total, elapsed)
+
     for data, target in loader:
         data, target = data.to(device), target.to(device)
         optimizer.zero_grad()
@@ -93,22 +120,23 @@ def train(args, model, device, loader, optimizer, epoch, step):
         loss.backward()
         optimizer.step()
         losses.append(loss.detach())
-        samples += len(data)
+        samples += len(data) * world
         step += 1
         now = time.time()
-        if now - last >= args.progress_interval:
+        if rank == 0 and now - last >= args.progress_interval:
             last = now
-            event("progress", epoch=epoch, step=step, samples=samples, total=total, seconds=now - start)
+            progress(now)
         if args.dry_run:
             break
-    event(
-        "train",
-        epoch=epoch,
-        step=step,
-        samples=samples,
-        loss=torch.stack(losses).mean().item(),
-        lr=optimizer.param_groups[0]["lr"],
-    )
+    loss = torch.stack(losses).mean()
+    if world > 1:
+        dist.all_reduce(loss)
+        loss /= world
+    loss = loss.item()
+    if rank == 0:
+        progress(time.time())
+        event("train", epoch=epoch, step=step, samples=samples, loss=loss, lr=optimizer.param_groups[0]["lr"])
+        log.info("epoch %d: train loss %.4f at step %d", epoch, loss, step)
     return step, samples
 
 
@@ -125,46 +153,142 @@ def test(model, device, loader, epoch):
     total = len(loader.dataset)
     loss, correct = loss.item() / total, correct.item()
     event("test", epoch=epoch, loss=loss, accuracy=correct / total)
+    log.info("epoch %d: test loss %.4f, accuracy %.2f%% (%d / %d)", epoch, loss, 100 * correct / total, correct, total)
+    return loss
+
+
+@torch.no_grad()
+def save_samples(model, device, loader, correct=3, wrong=5):
+    """Images of the validation set the model gets right, and wrong (at most that many of each), as
+    samples/correct_1_label_7_predicted_7.png"""
+    model.eval()
+    folder = os.path.join(os.environ.get("BUJANG_OUTPUT_DIR") or ".", "samples")
+    os.makedirs(folder, exist_ok=True)
+    left = {"correct": correct, "wrong": wrong}
+    saved = {"correct": 0, "wrong": 0}
+    for data, target in loader:
+        predictions = model(data.to(device)).argmax(dim=1).cpu()
+        for image, label, predicted in zip(data, target.tolist(), predictions.tolist()):
+            kind = "correct" if label == predicted else "wrong"
+            if saved[kind] == left[kind]:
+                continue
+            saved[kind] += 1
+            pixels = (image * 0.3081 + 0.1307).clamp(0, 1)  # the normalization of datasets_of, undone
+            picture = transforms.functional.to_pil_image(pixels)
+            name = f"{kind}_{saved[kind]}_label_{label}_predicted_{predicted}.png"
+            # larger, the pixels kept sharp
+            picture.resize((168, 168), resample=0).save(os.path.join(folder, name))
+        if saved == left:
+            break
+    log.info("saved %d correct and %d wrong images in %s", saved["correct"], saved["wrong"], folder)
+
+
+def datasets_of(args, download=False):
+    transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))])
+    return (
+        datasets.MNIST(args.data_dir, train=True, download=download, transform=transform),
+        datasets.MNIST(args.data_dir, train=False, transform=transform),
+    )
+
+
+def run(rank, world, args, port):
+    """The training of one process: the whole of it, or GPU `rank` of `world`"""
+    if rank == 0:
+        # the messages to log.jsonl and, readable, to stderr (the job's log)
+        setup_jsonl()
+        logging.getLogger().addHandler(logging.StreamHandler(sys.stderr))
+
+    device = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
+    if world > 1:
+        torch.cuda.set_device(device)
+        dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    torch.manual_seed(args.seed + rank)
+
+    if rank == 0:
+        gpu = torch.cuda.get_device_name() if device.type == "cuda" else ""
+        event("config", **asdict(args), device=device.type, gpu=gpu, world_size=world)
+        log.info("host %s, torch %s", socket.gethostname(), torch.__version__)
+        if device.type == "cuda":
+            log.info("%d GPU(s): %s", world, gpu)
+        else:
+            log.warning("no GPU visible: training on the CPU")
+
+    train_set, test_set = datasets_of(args)
+    # the workers are kept: forking them again from every process at each epoch is slow with several GPUs
+    loader_args = {
+        "num_workers": args.workers,
+        "pin_memory": device.type == "cuda",
+        "persistent_workers": args.workers > 0,
+    }
+    if rank == 0:
+        train_set = TimedDataset(train_set)  # when the workers load the batches
+    sampler = DistributedSampler(train_set, world, rank, seed=args.seed) if world > 1 else None
+    train_loader = torch.utils.data.DataLoader(
+        train_set, batch_size=args.batch_size, shuffle=sampler is None, sampler=sampler, **loader_args
+    )
+    train_loader = TimedIterator(train_loader, device=device)  # every rank: they sum their batch sizes
+    test_loader = torch.utils.data.DataLoader(test_set, batch_size=args.test_batch_size, **loader_args)
+
+    if rank == 0:
+        log.info("data: %d training and %d test images in %s", len(train_set), len(test_set), args.data_dir)
+        log.info("%d steps per epoch, batch size %d per GPU", len(train_loader), args.batch_size)
+
+    net = Net().to(device)
+    model = DistributedDataParallel(net, device_ids=[rank]) if world > 1 else net
+    optimizer = torch.optim.Adadelta(model.parameters(), lr=args.lr)
+    scheduler = StepLR(optimizer, step_size=1, gamma=args.gamma)
+
+    if rank == 0:
+        log.info("model: %s, %d parameters", type(net).__name__, sum(p.numel() for p in net.parameters()))
+        log.info("training: %d epoch(s), %d steps", args.epochs, total_steps(args, train_loader))
+
+    step = 0
+    best = float("inf")
+    started = time.time()
+    for epoch in range(1, args.epochs + 1):
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        start = time.time()
+        if rank == 0:
+            log.info("epoch %d / %d: start, lr %.4g", epoch, args.epochs, optimizer.param_groups[0]["lr"])
+        step, samples = train(args, model, device, train_loader, optimizer, epoch, step, rank, world, started)
+        seconds = time.time() - start  # after the loss of the epoch is read: the GPU work is done
+        if rank == 0:
+            event("epoch", epoch=epoch, seconds=seconds, samples_per_second=samples / seconds)
+            train_loader.record_lap("trained")
+            log.info("epoch %d: trained in %.1f s, %.0f samples/s", epoch, seconds, samples / seconds)
+            loss = test(net, device, test_loader, epoch)
+            train_loader.record_lap("tested")
+            if loss > best:
+                log.warning("epoch %d: the test loss is above the best one (%.4f > %.4f)", epoch, loss, best)
+            best = min(best, loss)
+        scheduler.step()
+
+    if rank == 0:
+        log.info("done: %d steps in %.1f s, best test loss %.4f", step, time.time() - started, best)
+        save_samples(net, device, test_loader)
+    if rank == 0 and args.save_model:
+        os.makedirs(args.checkpoint_dir, exist_ok=True)
+        path = os.path.join(args.checkpoint_dir, "mnist_cnn.pt")
+        torch.save(net.state_dict(), path)
+        event("checkpoint", path=os.path.abspath(path), epoch=args.epochs)
+        log.info("saved %s", path)
+    if world > 1:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 def main(argv=None):
     args = arguments(argv)
-    # the messages to log.jsonl and, readable, to stderr (the job's log)
-    setup_jsonl()
-    logging.getLogger().addHandler(logging.StreamHandler(sys.stderr))
-
-    torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    event(
-        "config", **asdict(args), device=str(device), gpu=torch.cuda.get_device_name() if device.type == "cuda" else ""
-    )
-
-    transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))])
-    train_set = datasets.MNIST(args.data_dir, train=True, download=True, transform=transform)
-    test_set = datasets.MNIST(args.data_dir, train=False, transform=transform)
-    loader_args = {"num_workers": args.workers, "pin_memory": device.type == "cuda"}
-    train_loader = torch.utils.data.DataLoader(train_set, batch_size=args.batch_size, shuffle=True, **loader_args)
-    test_loader = torch.utils.data.DataLoader(test_set, batch_size=args.test_batch_size, **loader_args)
-
-    model = Net().to(device)
-    optimizer = torch.optim.Adadelta(model.parameters(), lr=args.lr)
-    scheduler = StepLR(optimizer, step_size=1, gamma=args.gamma)
-
-    step = 0
-    for epoch in range(1, args.epochs + 1):
-        start = time.time()
-        step, samples = train(args, model, device, train_loader, optimizer, epoch, step)
-        seconds = time.time() - start  # after the loss of the epoch is read: the GPU work is done
-        event("epoch", epoch=epoch, seconds=seconds, samples_per_second=samples / seconds)
-        test(model, device, test_loader, epoch)
-        scheduler.step()
-
-    if args.save_model:
-        os.makedirs(args.checkpoint_dir, exist_ok=True)
-        path = os.path.join(args.checkpoint_dir, "mnist_cnn.pt")
-        torch.save(model.state_dict(), path)
-        event("checkpoint", path=os.path.abspath(path), epoch=args.epochs)
-        log.info("saved %s", path)
+    datasets_of(args, download=True)  # once, before the processes start
+    world = torch.cuda.device_count()
+    if world > 1:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        mp.spawn(run, args=(world, args, port), nprocs=world)
+    else:
+        run(0, 1, args, None)
 
 
 if __name__ == "__main__":
