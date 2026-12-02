@@ -16,7 +16,7 @@ Writes to $BUJANG_OUTPUT_DIR (the current folder outside a bujang job), synced b
     - "epoch":  epoch, seconds, samples_per_second, after each epoch
     - "gpu": load, memory, temperature and power of each GPU, every second (with voir installed)
     - "rate", "span", "lap": the timings of each batch: its throughput, and the time spent waiting for it
-      and working on it (TimedIterator), after each epoch, by rank 0
+      and working on it (TimedIterator), after each epoch, by rank 0; and a "span" per training epoch, by every rank
 * load.train.w<worker>.jsonl: the "span" events of the data loader workers (TimedDataset), by rank 0
 * samples/*.png: images of the validation set to inspect, at the end: 3 the model gets right and at most 5 it
   gets wrong, their label and the prediction in their name
@@ -85,6 +85,7 @@ class Arguments:
     save_model: bool = False  # save the model to --checkpoint-dir
     # where --save-model writes: the workspace, kept on the cluster (output/ is synced back)
     checkpoint_dir: str = os.path.join(os.environ.get("BUJANG_WORKSPACE_DIR") or ".", "checkpoints")
+    trace_epochs: int = 20  # epochs whose batches are all in the Gantt chart, spread over the training
     log_ranks: str = "all"  # the ranks that write their data and logs: all, or comma separated ranks ("0", "0,3")
     seed: int = 1  # random seed
     workers: int = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))  # data loader workers, per GPU
@@ -183,8 +184,8 @@ def test(model, device, loader, epoch, world):
 
 @torch.no_grad()
 def save_samples(model, device, loader, correct=3, wrong=5):
-    """Images of the validation set (the part of this rank) the model gets right, and wrong (at most that many of each), as
-    samples/correct_1_label_7_predicted_7.png"""
+    """Images of the validation set (the part of this rank) the model gets right, and wrong (at most that many of
+    each), as samples/correct_1_label_7_predicted_7.png"""
     model.eval()
     folder = os.path.join(os.environ.get("BUJANG_OUTPUT_DIR") or ".", "samples")
     os.makedirs(folder, exist_ok=True)
@@ -228,7 +229,8 @@ def loaders_of(args, rank, world, device):
     }
     sampler = DistributedSampler(train_set, world, rank, seed=args.seed) if world > 1 else None
     if rank == 0:
-        train_set = TimedDataset(train_set)  # when the workers load the batches: of rank 0, as TimedIterator
+        # when the workers load the batches: of rank 0, as TimedIterator
+        train_set = TimedDataset(train_set, max_spans=10_000)
     train_loader = DataLoader(
         train_set, batch_size=args.batch_size, shuffle=sampler is None, sampler=sampler, **loader_args
     )
@@ -275,16 +277,24 @@ def run(rank, world, args, port):
     log.info("model: %s, %d parameters", type(net).__name__, sum(p.numel() for p in net.parameters()))
     log.info("training: %d epoch(s), %d steps", args.epochs, total_steps(args, train_loader))
 
+    # the epochs with the spans of their batches; the others have their rates, laps and epoch span only
+    count = min(args.trace_epochs, args.epochs)
+    traced = {1 + i * args.epochs // count for i in range(count)}
+
     step = 0
     best = float("inf")
     started = time.time()
     for epoch in range(1, args.epochs + 1):
         if sampler is not None:
             sampler.set_epoch(epoch)
+        train_loader.max_spans = None if epoch in traced else 0
         start = time.time()
         log.info("epoch %d / %d: start, lr %.4g", epoch, args.epochs, optimizer.param_groups[0]["lr"])
         step, samples = train(args, model, device, train_loader, optimizer, epoch, step, world, started)
-        seconds = time.time() - start  # after the loss of the epoch is read: the GPU work is done
+        end = time.time()  # after the loss of the epoch is read: the GPU work is done
+        seconds = end - start
+        # the bar of the epoch in the Gantt chart, next to those of TimedIterator
+        event("span", task="train", name="epoch", epoch=epoch, start=start, end=end, seconds=seconds)
         event("epoch", epoch=epoch, seconds=seconds, samples_per_second=samples / seconds)
         train_loader.record_lap("trained")
         log.info("epoch %d: trained in %.1f s, %.0f samples/s", epoch, seconds, samples / seconds)

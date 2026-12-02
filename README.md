@@ -32,7 +32,7 @@ those of rank 0.
 | | `checkpoint` | `path`, `epoch` (with `--save-model`) |
 | | `gpu` | `device`, `load`, `memory_used`, `memory_total`, `temperature`, `power`, every second (with voir) |
 | | `rate` | `batch`, `rate` (items/s), `batch_size`, `elapsed`, `start`, `end`, each batch |
-| | `span` | `name` (`init`, `next`, `work`), `batch`, `start`, `end`, `seconds`: where the time goes |
+| | `span` | `name` (`init`, `next`, `work`), `batch`, `start`, `end`, `seconds`: where the time goes; and `epoch`, a training epoch (`epoch`), by every rank. The batches of `--trace-epochs` epochs (20), spread over the training |
 | | `lap` | `name`, `at`, `elapsed` |
 | `load.train.w<worker>.jsonl` | `span` | `name` (`load`), `worker`, `start`, `end`: the batches made by the data loader workers |
 | `samples/*.png` | | images of the validation set: 3 correct and at most 5 wrong ones, the label and the prediction in the name |
